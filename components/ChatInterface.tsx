@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import io, { Socket } from 'socket.io-client'
+import ChatHistory, { type HistoryAccess } from './ChatHistory'
 import OnlineStats from './OnlineStats'
 
 interface Message {
@@ -26,6 +27,15 @@ export default function ChatInterface({ onBackToHome }: ChatInterfaceProps) {
     const [strangerCountry, setStrangerCountry] = useState<string>('')
     const [connectionStatus, setConnectionStatus] = useState<string>('Click "Skip" to start chatting')
     const [message, setMessage] = useState('')
+    const [historyAvailable, setHistoryAvailable] = useState(false)
+    const [saveText, setSaveText] = useState(false)
+    const [access, setAccess] = useState<HistoryAccess | null>(null)
+    const [historyWarning, setHistoryWarning] = useState('')
+    useEffect(() => {
+        fetch('/api/status').then(res => res.json())
+            .then(data => setHistoryAvailable(data.historyEnabled === true))
+            .catch(() => setHistoryAvailable(false))
+    }, [])
     const [showRules, setShowRules] = useState(true)
     const [selectedImage, setSelectedImage] = useState<string | null>(null)
     const [imageTimer, setImageTimer] = useState<number>(0) // Default: Never expires
@@ -172,6 +182,7 @@ export default function ChatInterface({ onBackToHome }: ChatInterfaceProps) {
         if (showRules) return // Don't connect until rules are accepted
 
         const newSocket = io({
+            auth: { saveText },
             path: '/socket.io',
             transports: ['websocket', 'polling'],
             reconnectionAttempts: 5,
@@ -192,7 +203,8 @@ export default function ChatInterface({ onBackToHome }: ChatInterfaceProps) {
         })
 
         newSocket.on('matched', (data: any) => {
-            console.log('Matched with a stranger!', data)
+            setAccess(data?.history || null)
+            setHistoryWarning('')
             // Clear timeout when real match is found
             if (searchTimeout) {
                 clearTimeout(searchTimeout)
@@ -224,6 +236,8 @@ export default function ChatInterface({ onBackToHome }: ChatInterfaceProps) {
             }])
         })
 
+        newSocket.on('history-unavailable', () => setHistoryWarning('History unavailable. Some messages may be missing.'))
+        newSocket.on('message-rejected', () => setHistoryWarning('Message was not delivered.'))
         newSocket.on('stranger-disconnected', () => {
             console.log('Stranger disconnected')
             setIsConnected(false)
@@ -264,7 +278,7 @@ export default function ChatInterface({ onBackToHome }: ChatInterfaceProps) {
             if (searchTimeout) clearTimeout(searchTimeout)
             newSocket.close()
         }
-    }, [showRules]) // Removed isConnected from dependencies to prevent re-initialization
+    }, [showRules, saveText]) // Removed isConnected from dependencies to prevent re-initialization
 
     const getBotResponse = (userMessage: string): string => {
         const msg = userMessage.toLowerCase().trim()
@@ -364,6 +378,8 @@ export default function ChatInterface({ onBackToHome }: ChatInterfaceProps) {
         setBotName('') // Reset bot identity
         setBotAge(0)
         if (socket) {
+            setAccess(null)
+            setHistoryWarning('')
             setMessages([])
             setIsConnected(false)
             setIsSearching(true)
@@ -494,6 +510,12 @@ export default function ChatInterface({ onBackToHome }: ChatInterfaceProps) {
                                 <li>Respect others and be kind</li>
                                 <li>Violators will be banned</li>
                             </ul>
+                            {historyAvailable && <label className="flex gap-2 mb-5 items-start text-sm">
+                                <input type="checkbox" className="mt-1" checked={saveText}
+                                    onChange={event => setSaveText(event.target.checked)} />
+                                Save text for one hour if both people agree. Images are excluded.
+                                Starting a new match or leaving the page clears your access.
+                            </label>}
                             <button
                                 onClick={handleAgreeRules}
                                 className="bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-6 rounded"
@@ -508,6 +530,8 @@ export default function ChatInterface({ onBackToHome }: ChatInterfaceProps) {
             {/* Chat Status */}
             <div className="bg-gray-100 px-4 py-2 text-sm text-gray-700 border-b border-gray-300">
                 {connectionStatus}
+                {access && <ChatHistory key={access.id} access={access} />}
+                {historyWarning && <span role="status" className="ml-2">{historyWarning}</span>}
             </div>
 
             {/* Messages Area */}
@@ -653,6 +677,7 @@ export default function ChatInterface({ onBackToHome }: ChatInterfaceProps) {
                         value={message}
                         onChange={(e) => setMessage(e.target.value)}
                         onKeyPress={handleKeyPress}
+                        maxLength={4000}
                         placeholder="Type a message..."
                         disabled={!isConnected}
                         className="flex-1 px-4 py-3 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 text-black"

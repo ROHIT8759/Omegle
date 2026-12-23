@@ -1,5 +1,10 @@
 # Omegle Clone
 
+## Optional MongoDB text history
+
+[Setup, retention, access checks and reproducible browser tests](Docs/mongo-history.md).
+Run `npm run test:history` on Node 22 or 24 to exercise the real database and Socket.IO server locally.
+
 A real-time chat application similar to Omegle, built with Next.js and Socket.IO.
 
 ## Features

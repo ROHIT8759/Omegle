@@ -11,12 +11,11 @@ const dev = process.env.NODE_ENV !== 'production'
 const hostname = process.env.HOSTNAME || 'localhost'
 const port = process.env.PORT || 3000
 
-const app = next({ dev, hostname, port })
-const handle = app.getRequestHandler()
+const { connectHistory } = require('./lib/chatHistory')
 
 // Initialize Supabase (optional - will be null if not configured)
 let supabase = null
-if (process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) {
+if (!process.env.MONGODB_URI && process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) {
     try {
         supabase = createClient(
             process.env.NEXT_PUBLIC_SUPABASE_URL,
@@ -26,21 +25,24 @@ if (process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_ANO
     } catch (error) {
         console.warn('⚠️  Supabase not configured:', error.message)
     }
-} else {
-    console.warn('⚠️  Supabase credentials not found - running without database storage')
 }
 
-// Store waiting users and active connections
-let waitingUsers = []
-let activeConnections = new Map() // socketId -> partnerId
-let userSessions = new Map() // socketId -> { sessionId, country, ip }
-let sessionStartTimes = new Map() // sessionId -> startTime
+function createChatServer(handle, history = null) {
+    // Store waiting users and active connections
+    let waitingUsers = []
+    let activeConnections = new Map() // socketId -> partnerId
+    let userSessions = new Map() // socketId -> { sessionId, country, ip }
+    let sessionStartTimes = new Map() // sessionId -> startTime
 
-app.prepare().then(() => {
     const server = createServer(async (req, res) => {
         try {
             const parsedUrl = parse(req.url, true)
 
+            if (parsedUrl.pathname.startsWith('/api/history/')) {
+                if (history) return history.api(req, res)
+                res.writeHead(404)
+                return res.end()
+            }
             // Add diagnostic endpoint
             if (parsedUrl.pathname === '/api/status') {
                 res.writeHead(200, {
@@ -49,6 +51,7 @@ app.prepare().then(() => {
                 })
                 res.end(JSON.stringify({
                     status: 'ok',
+                    historyEnabled: Boolean(history),
                     waitingUsers: waitingUsers.length,
                     activeConnections: activeConnections.size / 2,
                     totalOnline: waitingUsers.length + (activeConnections.size / 2) * 2,
@@ -114,6 +117,7 @@ app.prepare().then(() => {
         // Store user info temporarily
         userSessions.set(socket.id, {
             country,
+            saveText: socket.handshake.auth?.saveText === true,
             ip: clientIP,
             geoInfo
         })
@@ -125,6 +129,7 @@ app.prepare().then(() => {
             // Check if user is already in a chat
             if (activeConnections.has(socket.id)) {
                 const partnerId = activeConnections.get(socket.id)
+                sessionStartTimes.delete(userSessions.get(socket.id)?.sessionId)
                 activeConnections.delete(socket.id)
                 activeConnections.delete(partnerId)
 
@@ -160,6 +165,7 @@ app.prepare().then(() => {
                 sessionStartTimes.set(sessionId, Date.now())
 
                 // Store session for both users
+                userSessions.get(socket.id).ready = userSessions.get(partnerId).ready = false
                 userSessions.get(socket.id).sessionId = sessionId
                 userSessions.get(partnerId).sessionId = sessionId
 
@@ -183,9 +189,22 @@ app.prepare().then(() => {
                     }
                 }
 
-                // Notify both users they are matched with country info
-                socket.emit('matched', { country: user2Info.country })
-                io.to(partnerId).emit('matched', { country: user1Info.country })
+                // Only a mutual opt-in creates a history. Never give one socket the other's grant.
+                let grants = []
+                if (history && user1Info.saveText && user2Info.saveText) {
+                    try {
+                        grants = await history.open()
+                    } catch {
+                        console.warn('History unavailable for this conversation')
+                    }
+                }
+                if (activeConnections.get(socket.id) !== partnerId ||
+                    user1Info.sessionId !== sessionId || user2Info.sessionId !== sessionId) return
+                user1Info.grant = grants[0]
+                user2Info.grant = grants[1]
+                user1Info.ready = user2Info.ready = true
+                socket.emit('matched', { country: user2Info.country, history: grants[0]?.access })
+                io.to(partnerId).emit('matched', { country: user1Info.country, history: grants[1]?.access })
 
                 console.log('Matched:', socket.id, 'with', partnerId)
             } else {
@@ -202,7 +221,13 @@ app.prepare().then(() => {
 
             if (partnerId) {
                 const userSession = userSessions.get(socket.id)
-                const messageText = typeof data === 'string' ? data : data.text
+                if (!userSession?.ready) return
+                const { sessionId, grant } = userSession
+                const messageText = typeof data === 'string' ? data : data?.text
+                if (typeof messageText !== 'string' || !messageText.trim() || messageText.length > 4000) {
+                    socket.emit('message-rejected')
+                    return
+                }
                 const hasImage = data.image ? true : false
                 let imageUrl = null
 
@@ -216,6 +241,15 @@ app.prepare().then(() => {
                         }
                     } catch (error) {
                         console.error('Error uploading image:', error)
+                    }
+                }
+
+                if (activeConnections.get(socket.id) !== partnerId || userSession.sessionId !== sessionId) return
+                if (grant && !hasImage) {
+                    try {
+                        if (!await history.append(grant, messageText)) socket.emit('history-unavailable')
+                    } catch {
+                        socket.emit('history-unavailable')
                     }
                 }
 
@@ -236,6 +270,7 @@ app.prepare().then(() => {
                 }
 
                 // Send message to partner
+                if (activeConnections.get(socket.id) !== partnerId || userSession.sessionId !== sessionId) return
                 io.to(partnerId).emit('message', { text: messageText, image: imageUrl })
                 console.log('Message from', socket.id, 'to', partnerId)
             }
@@ -268,6 +303,7 @@ app.prepare().then(() => {
                     }
                 }
 
+                sessionStartTimes.delete(userSessions.get(socket.id)?.sessionId)
                 activeConnections.delete(socket.id)
                 activeConnections.delete(partnerId)
 
@@ -319,6 +355,7 @@ app.prepare().then(() => {
                     }
                 }
 
+                sessionStartTimes.delete(userSessions.get(socket.id)?.sessionId)
                 activeConnections.delete(socket.id)
                 activeConnections.delete(partnerId)
 
@@ -333,9 +370,26 @@ app.prepare().then(() => {
         })
     })
 
+    return { server, io }
+}
+
+module.exports = { createChatServer }
+
+async function main() {
+    const app = next({ dev, hostname, port })
+    await app.prepare()
+    const history = process.env.MONGODB_URI
+        ? await connectHistory(process.env.MONGODB_URI, process.env.CHAT_HISTORY_SECRET)
+        : null
+    const { server } = createChatServer(app.getRequestHandler(), history)
     server.listen(port, (err) => {
         if (err) throw err
         console.log(`> Ready on http://${hostname}:${port}`)
         console.log(`> Socket.IO server running on the same port`)
     })
+}
+
+if (require.main === module) main().catch(error => {
+    console.error('Chat server failed to start:', error.name)
+    process.exit(1)
 })
